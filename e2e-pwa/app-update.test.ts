@@ -1,16 +1,105 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { GamePage } from "../e2e/pages/game.page"
 import { PlayerSetupPage } from "../e2e/pages/player-setup.page"
 
-test("updates with one click while another window keeps its unfinished move", async ({
+test("installs an update while each window is hidden, once its unfinished move is gone", async ({
   page,
   context,
   baseURL,
+}) => {
+  await withReleases(baseURL!, async (origin, release) => {
+    await startGame(page, origin)
+    const game = new GamePage(page)
+    await game.placeWord(7, 7, "CAT")
+    await game.endTurn()
+    await expect(game.getCellByLabel("H8").getByText("C", { exact: true })).toBeVisible()
+
+    const other = await context.newPage()
+    await other.goto(page.url())
+    const otherGame = new GamePage(other)
+    await addDraft(otherGame)
+    await mark(page)
+    await mark(other)
+
+    await release(page)
+    await Promise.all([page.waitForEvent("load"), hide(page)])
+    expect(await isMarked(page)).toBe(false)
+    // The committed move was saved before the reload.
+    await expect(game.getCellByLabel("H8").getByText("C", { exact: true })).toBeVisible()
+    expect(await isMarked(other)).toBe(true)
+
+    // The unfinished move's leave guard must hold the hidden window across its retries.
+    await other.evaluate(() => {
+      const counter = window as unknown as { leaveChecks: number }
+      counter.leaveChecks = 0
+      addEventListener("beforeunload", () => counter.leaveChecks++)
+    })
+    await hide(other)
+    await expect
+      .poll(() => other.evaluate(() => (window as unknown as { leaveChecks: number }).leaveChecks))
+      .toBeGreaterThanOrEqual(2)
+    expect(await isMarked(other)).toBe(true)
+    await expect(otherGame.getCellByLabel("H10").getByText("D", { exact: true })).toBeVisible()
+    await expect(other.getByRole("complementary", { name: "App update" })).toHaveCount(0)
+    await Promise.all([other.waitForEvent("load"), clearDraft(otherGame)])
+    expect(await isMarked(other)).toBe(false)
+  })
+})
+
+test("offers the update button when an unfinished move keeps the app in the foreground", async ({
+  page,
+  baseURL,
 }, testInfo) => {
-  // Worker updates bypass Playwright routes, so serve the changed worker from a real server.
-  let updated = false
+  await page.clock.install()
+  await withReleases(baseURL!, async (origin, release) => {
+    await startGame(page, origin)
+    const game = new GamePage(page)
+    await addDraft(game)
+    await mark(page)
+    await release(page)
+    const notice = page.getByRole("complementary", { name: "App update" })
+    // Workbox reports the waiting worker on a short timer; run it before the long wait.
+    await page.clock.fastForward("01:00")
+    await page.clock.fastForward("58:00")
+    // Let the page render whatever the elapsed hour's timers produced before checking.
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 100)))
+    expect(await notice.count()).toBe(0)
+    await page.clock.fastForward("03:00")
+    await expect(notice.getByRole("button", { name: "Update now" })).toBeVisible()
+    const bounds = await notice.boundingBox()
+    const viewport = page.viewportSize()!
+    expect(bounds!.x).toBeLessThan(viewport.width / 2)
+    expect(bounds!.y).toBeGreaterThan(viewport.height / 2)
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width)
+    await notice.screenshot({ path: testInfo.outputPath("update-notice.png") })
+
+    await notice.getByRole("button", { name: "Update now" }).click()
+    await expect(notice.getByRole("alert")).toHaveText(
+      "Finish or cancel your changes, then try again.",
+    )
+    expect(await isMarked(page)).toBe(true)
+    await clearDraft(game)
+    await Promise.all([
+      page.waitForEvent("load"),
+      notice.getByRole("button", { name: "Update now" }).click(),
+    ])
+    expect(await isMarked(page)).toBe(false)
+  })
+})
+
+// HELPERS
+
+/** Serve the app through a proxy that can publish a changed service worker. */
+async function withReleases(
+  /** The production preview being proxied. */
+  baseURL: string,
+  /** The test, given the proxy origin and a function that publishes and detects a release. */
+  run: (origin: string, release: (page: Page) => Promise<void>) => Promise<void>,
+) {
+  // Chrome bypasses request interception when fetching an updated worker.
+  let released = false
   const server = createServer(async (request, response) => {
     try {
       const upstream = await fetch(new URL(request.url!, baseURL))
@@ -18,8 +107,8 @@ test("updates with one click while another window keeps its unfinished move", as
       response.setHeader("Content-Type", upstream.headers.get("content-type") ?? "text/plain")
       const body = Buffer.from(await upstream.arrayBuffer())
       response.end(
-        updated && request.url === "/sw.js"
-          ? Buffer.concat([body, Buffer.from("\n// Update test version\n")])
+        released && request.url === "/sw.js"
+          ? Buffer.concat([body, Buffer.from("\n// New worker version\n")])
           : body,
       )
     } catch {
@@ -28,63 +117,90 @@ test("updates with one click while another window keeps its unfinished move", as
   })
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  try {
-    await page.goto(origin)
-    await page.evaluate(async () => {
-      await navigator.serviceWorker.ready
-    })
-    await page.reload()
-    await page.getByRole("button", { name: "New game" }).click()
-    const setup = new PlayerSetupPage(page)
-    await setup.addNewPlayer(0, "Alice")
-    await setup.addNewPlayer(1, "Bob")
-    await setup.startGame()
-    await expect(page.getByRole("grid", { name: "Scrabble board" })).toBeVisible()
-    await expect(page.getByRole("region", { name: "Alice's score panel" })).toBeVisible()
-
-    const other = await context.newPage()
-    await other.goto(page.url())
-    const otherGame = new GamePage(other)
-    await otherGame.clickCell(7, 7)
-    await otherGame.typeLetters("CAT")
-    await other.evaluate(() => Object.assign(window, { updateTestWindow: "original" }))
-
-    updated = true
+  /** Publish the new worker and wait until the browser holds it in waiting. */
+  const release = async (page: Page) => {
+    released = true
     await page.evaluate(async () => {
       const registration = await navigator.serviceWorker.getRegistration()
       await registration!.update()
     })
-    const notice = page.getByRole("complementary", { name: "App update" })
-    await expect(notice.getByRole("button", { name: "Update now" })).toBeVisible()
-    const bounds = await notice.boundingBox()
-    const viewport = page.viewportSize()!
-    expect(bounds!.x).toBeLessThan(viewport.width / 2)
-    expect(bounds!.y).toBeGreaterThan(viewport.height / 2)
-    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width)
-    await notice.screenshot({ path: testInfo.outputPath("update-notice.png") })
-    await page.evaluate(() => Object.assign(window, { updateTestWindow: "original" }))
-    await Promise.all([
-      page.waitForEvent("load"),
-      notice.getByRole("button", { name: "Update now" }).click(),
-    ])
-    expect(await page.evaluate(() => "updateTestWindow" in window)).toBe(false)
-    await expect(page.getByRole("region", { name: "Alice's score panel" })).toBeVisible()
-    expect(await other.evaluate(() => "updateTestWindow" in window)).toBe(true)
-    await expect(otherGame.getCellByLabel("H8").getByText("C", { exact: true })).toBeVisible()
-    await other.getByRole("button", { name: "Update now" }).click()
-    await expect(other.getByRole("alert")).toHaveText(
-      "Finish or cancel your changes, then try again.",
-    )
-    for (let index = 0; index < 3; index++) await otherGame.pressKey("Backspace")
-    await Promise.all([
-      other.waitForEvent("load"),
-      other.getByRole("button", { name: "Update now" }).click(),
-    ])
-    expect(await other.evaluate(() => "updateTestWindow" in window)).toBe(false)
+    await expect
+      .poll(() =>
+        page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.waiting),
+      )
+      .toBe(true)
+  }
+  try {
+    await run(origin, release)
   } finally {
     server.closeAllConnections()
     await new Promise<void>((resolve, reject) =>
       server.close(error => (error ? reject(error) : resolve())),
     )
   }
-})
+}
+
+/** Load the app under a controlling worker and start a two-player game, which is also input. */
+async function startGame(
+  /** The page to start. */
+  page: Page,
+  /** The proxy origin. */
+  origin: string,
+) {
+  await page.goto(origin)
+  await page.evaluate(async () => {
+    await navigator.serviceWorker.ready
+  })
+  await page.reload()
+  await page.getByRole("button", { name: "New game" }).click()
+  const setup = new PlayerSetupPage(page)
+  await setup.addNewPlayer(0, "Alice")
+  await setup.addNewPlayer(1, "Bob")
+  await setup.startGame()
+  await expect(page.getByRole("grid", { name: "Scrabble board" })).toBeVisible()
+}
+
+/** Place tiles for a move without committing it. */
+async function addDraft(
+  /** The game that holds the unfinished move. */
+  game: GamePage,
+) {
+  await game.clickCell(9, 7)
+  await game.typeLetters("DOG")
+}
+
+/** Remove the unfinished move's tiles so leaving no longer loses them. */
+async function clearDraft(
+  /** The game that holds the unfinished move. */
+  game: GamePage,
+) {
+  for (let index = 0; index < 3; index++) await game.pressKey("Backspace")
+}
+
+/** Tag the current document so a reload is detectable. */
+async function mark(
+  /** The page to tag. */
+  page: Page,
+) {
+  await page.evaluate(() => Object.assign(window, { updateTestWindow: "original" }))
+}
+
+/** Whether the page still shows the tagged document. */
+function isMarked(
+  /** The page to inspect. */
+  page: Page,
+) {
+  return page.evaluate(() => "updateTestWindow" in window)
+}
+
+/** Report the page as hidden, as switching apps or tabs would. */
+async function hide(
+  /** The page to hide. */
+  page: Page,
+) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" })
+    Object.defineProperty(document, "hidden", { configurable: true, value: true })
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+}

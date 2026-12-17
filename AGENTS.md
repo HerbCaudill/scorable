@@ -38,6 +38,7 @@ src/
 │   ├── BlankLetterDialog.tsx  # Dialog for selecting blank tile letter
 │   ├── BackButton.tsx  # Navigation back button
 │   ├── Header.tsx     # Reusable header with back button, title, and right content
+│   ├── UpdateNotice.tsx  # Silent service-worker updates with a fallback button (timing in updateTiming.ts)
 │   ├── SwipeToDelete.tsx  # Swipe gesture component for deleting items
 │   └── Histogram.tsx   # Histogram visualization component
 ├── lib/                # Business logic & types
@@ -210,6 +211,12 @@ Examples:
 
 Active/pressed state removes the shadow and translates the element down by the shadow height (simulating a button press).
 
+## App updates
+
+`UpdateNotice`, mounted once in `App.tsx`, installs new versions silently: when the page is hidden, or when the app starts or returns after 10 minutes away and nobody has touched it yet. It saves committed games (`repo.flush()`) before activating the worker and again before reloading. If an update finds no quiet moment for an hour, a small "Update now" button appears in the lower left.
+
+A reload must never lose work in progress. Any screen state that a reload would not restore exactly – tiles placed but not committed, a move correction, end-game rack entry, player setup – must call `usePreventReload(hasDraft)`, which the update flow honors through `beforeunload`. Committed moves and timer events live in the Automerge document and the route lives in the URL hash, so those survive a reload.
+
 ## Custom CSS animations
 
 The app defines custom animations in `src/index.css`:
@@ -226,6 +233,7 @@ The app uses the following z-index hierarchy (Tailwind classes):
 | `z-0` - `z-30` | Board elements (tiles, cursor, highlights)                 |
 | `z-60`         | Footer button containers (Timer, Pass, Tiles, End, Delete) |
 | `z-70`         | Mobile keyboard                                            |
+| `z-75`         | App update notice                                          |
 | `z-80`         | Dialog overlays and content (must be above all other UI)   |
 
 When adding new fixed/absolute positioned elements, be mindful of this hierarchy to ensure proper layering.
