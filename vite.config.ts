@@ -80,7 +80,7 @@ export default defineConfig({
     },
   },
   test: {
-    exclude: ["**/node_modules/**", "**/e2e/**", "**/e2e-pwa/**"],
+    exclude: ["**/node_modules/**", "**/e2e/**"],
   },
   build: {
     // The word list chunk is ~31MB (Scrabble dictionary with definitions).

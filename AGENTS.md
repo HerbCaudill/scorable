@@ -4,14 +4,15 @@ An app for keeping score during word games.
 
 ## Quick reference
 
-| Command          | Purpose                |
-| ---------------- | ---------------------- |
-| `pnpm dev`       | Start dev server       |
-| `pnpm test`      | Run Vitest tests       |
-| `pnpm test:pw`   | Run Playwright tests   |
-| `pnpm storybook` | Component development  |
-| `pnpm build`     | Production build       |
-| `pnpm format`    | Format code (Prettier) |
+| Command          | Purpose                              |
+| ---------------- | ------------------------------------ |
+| `pnpm dev`       | Start dev server                     |
+| `pnpm test`      | Run Vitest tests                     |
+| `pnpm test:pw`   | Run Playwright tests                 |
+| `pnpm test:pwa`  | Run real service-worker update tests |
+| `pnpm storybook` | Component development                |
+| `pnpm build`     | Production build                     |
+| `pnpm format`    | Format code (Prettier)               |
 
 ## Project structure
 
@@ -216,6 +217,10 @@ Active/pressed state removes the shadow and translates the element down by the s
 `UpdateNotice`, mounted once in `App.tsx`, installs new versions silently: when the page is hidden, or when the app starts or returns after 10 minutes away and nobody has touched it yet. It saves committed games (`repo.flush()`) before activating the worker and again before reloading. If an update finds no quiet moment for an hour, a small "Update now" button appears in the lower left.
 
 A reload must never lose work in progress. Any screen state that a reload would not restore exactly – tiles placed but not committed, a move correction, end-game rack entry, player setup – must call `usePreventReload(hasDraft)`, which the update flow honors through `beforeunload`. Committed moves and timer events live in the Automerge document and the route lives in the URL hash, so those survive a reload.
+
+For work a reload would lose that should not make closing the tab ask "Leave site?", use `useHoldUpdates(held, message)` instead; the message is what the fallback button shows. Nothing uses it yet. `UpdateNotice` follows the service worker registration directly rather than relying only on vite-plugin-pwa's callbacks, which miss updates another window activates quickly and updates to a first visit. It passes a no-op `onNeedReload`, because without one vite-plugin-pwa reloads every window the moment a new worker takes control.
+
+`pnpm test:pwa` builds the app and exercises real service-worker updates in `e2e/pwa/` on a production preview, on a port derived from the checkout path (override with `PW_PWA_PORT`).
 
 ## Custom CSS animations
 

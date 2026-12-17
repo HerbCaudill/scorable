@@ -21,6 +21,11 @@
   </head>
   <body class="">
     <div id="root"></div>
+    <script>
+      // The app mounts only after Automerge's WebAssembly loads. Remember which service worker served
+      // this page, so the update notice can tell when a newer one took over in the meantime.
+      window.pageController = navigator.serviceWorker?.controller ?? null
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

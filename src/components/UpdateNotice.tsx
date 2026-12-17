@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from "react"
 import { registerSW } from "virtual:pwa-register"
 import { IconRefresh } from "@tabler/icons-react"
 import { Button } from "@/components/ui/button"
+import { updateHolds } from "./updateHolds"
 import { updateTiming } from "./updateTiming"
 
 /**
  * Install app updates at moments nobody can notice: while the page is hidden, or as it starts or
  * returns after a long absence and before any input. Each window saves its committed games first and
- * reloads only when no move or entry in progress would be lost. An update that finds no such moment
- * for a long time gets a quiet button.
+ * reloads only when no move or entry in progress, and no update hold, would be lost. An update that
+ * finds no such moment for a long time gets a quiet button.
  */
 export function UpdateNotice({ beforeReload }: Props) {
   const [offered, setOffered] = useState(false)
@@ -18,49 +19,79 @@ export function UpdateNotice({ beforeReload }: Props) {
     activated: false,
     requested: false,
     manual: false,
-    lastCheck: Date.now(),
-    // A cold start, such as iOS relaunching an evicted app, is as unnoticeable as a return.
-    freshUntil: Date.now() + updateTiming.returnGrace,
+    watched: new Set(),
+    lastCheck: 0,
+    freshUntil: 0,
   })
   const events = useRef<UpdateEvents>(undefined)
   const save = useRef(beforeReload)
-  save.current = beforeReload
-
-  /** Save committed games, then leave unless a move started meanwhile. Reports whether it left. */
-  const reload = async () => {
-    await save.current()
-    if (!leaveAllowed()) return false
-    location.reload()
-    return true
-  }
-
-  /** Activate the downloaded worker, or reload if another window already did. Reports whether it went ahead. */
-  const install = async () => {
-    const current = state.current
-    if (current.activated) return reload()
-    await save.current()
-    if (!leaveAllowed()) return false
-    current.requested = true
-    await current.activate?.()
-    return true
-  }
+  useEffect(() => {
+    save.current = beforeReload
+  }, [beforeReload])
 
   useEffect(() => {
     const current = state.current
     // Strict Mode repeats effects; registration and its callbacks must stay singular.
     if (current.activate) return
+    current.save = () => save.current()
+    current.lastCheck = Date.now()
+    // A cold start, such as iOS relaunching an evicted app, is as unnoticeable as a return, unless
+    // someone already touched the page before it mounted.
+    if (!navigator.userActivation?.hasBeenActive)
+      current.freshUntil = Date.now() + updateTiming.returnGrace
+
+    /** A new worker is waiting to take over. */
+    const found = () => {
+      if (current.pendingSince !== undefined) return
+      current.pendingSince = Date.now()
+      events.current?.ready()
+    }
+
+    /** The new worker took over, whichever window activated it. */
+    const activated = () => {
+      if (current.activated) return
+      current.activated = true
+      current.pendingSince ??= Date.now()
+      events.current?.activated()
+    }
+
+    /** Follow a new worker through its lifecycle. */
+    const watch = (
+      /** A worker that replaces the active one. */
+      worker: ServiceWorker | null,
+    ) => {
+      if (!worker || current.watched.has(worker)) return
+      current.watched.add(worker)
+      const changed = () => {
+        if (worker.state === "installed") found()
+        if (worker.state === "activated") activated()
+        if (worker.state === "activated" || worker.state === "redundant")
+          worker.removeEventListener("statechange", changed)
+      }
+      worker.addEventListener("statechange", changed)
+      changed()
+    }
+
+    // Workbox reports a waiting worker only after a short delay, and activation only to windows it
+    // already told and that had a controller. A window opened before any worker controlled it, or one
+    // whose update another window activated quickly, would never hear. The registration always tells.
     current.activate = registerSW({
+      // Without this, vite-plugin-pwa reloads every window it told about the update as soon as the
+      // new worker takes control, whatever the window is doing. Each window reloads itself instead.
+      onNeedReload: () => {},
       onRegisteredSW: (_url, registration) => {
         current.registration = registration
-      },
-      onNeedRefresh: () => {
-        current.pendingSince ??= Date.now()
-        events.current?.ready()
-      },
-      onNeedReload: () => {
-        current.activated = true
-        current.pendingSince ??= Date.now()
-        events.current?.activated()
+        if (!registration) return
+        const watchUpdates = () => {
+          // A first visit's worker is not an update.
+          if (!registration.active) return
+          // Another window may have activated a newer worker while this one was still loading.
+          if (window.pageController && registration.active !== window.pageController) activated()
+          watch(registration.waiting)
+          watch(registration.installing)
+        }
+        watchUpdates()
+        registration.addEventListener("updatefound", watchUpdates)
       },
     })
   }, [])
@@ -81,12 +112,12 @@ export function UpdateNotice({ beforeReload }: Props) {
     /** Apply a waiting update now if this is a quiet moment and nothing unsaved would be lost. */
     const installQuietly = () => {
       if (current.pendingSince === undefined || current.manual || !unnoticed()) return true
-      if (!leaveAllowed()) return false
+      if (blocker()) return false
       // A move started while saving, or a failure, waits for the next quiet moment; a long wait
       // still reaches the button.
-      install().then(
-        done => {
-          if (!done) current.requested = false
+      install(current).then(
+        blocked => {
+          if (blocked) current.requested = false
         },
         () => {
           current.requested = false
@@ -145,20 +176,27 @@ export function UpdateNotice({ beforeReload }: Props) {
       activated: () => {
         if (current.manual) {
           current.manual = false
-          reload().then(
-            done => {
-              if (done) return
+          reload(current).then(
+            blocked => {
+              if (!blocked) return
               setUpdating(false)
-              setError(finishFirst)
+              setError(blocked)
             },
             () => {
               setUpdating(false)
               setError(failed)
             },
           )
-        } else if ((current.requested || unnoticed()) && leaveAllowed())
-          // A failed save keeps this window open; the next quiet moment tries again.
-          reload().catch(() => {})
+        } else if (current.requested && !blocker())
+          reload(current).then(
+            blocked => {
+              if (blocked) installWhileHidden()
+            },
+            // A failed save keeps this window open; the next quiet moment tries again.
+            () => {},
+          )
+        // Saving may still be finishing, here or in the window that activated the worker.
+        else installWhileHidden()
         current.requested = false
       },
     }
@@ -175,20 +213,22 @@ export function UpdateNotice({ beforeReload }: Props) {
     }
   }, [])
 
-  /** Install on request from the fallback button, explaining when a move in progress blocks it. */
+  /** Install on request from the fallback button, explaining what blocks it. */
   const installNow = async () => {
     const current = state.current
     if (current.manual) return
     setError(undefined)
-    if (!leaveAllowed()) {
-      setError(finishFirst)
+    const blocked = blocker()
+    if (blocked) {
+      setError(blocked)
       return
     }
     current.manual = !current.activated
     setUpdating(true)
     try {
-      if (await install()) return
-      setError(finishFirst)
+      const stillBlocked = await install(current)
+      if (!stillBlocked) return
+      setError(stillBlocked)
     } catch {
       setError(failed)
     }
@@ -218,11 +258,40 @@ export function UpdateNotice({ beforeReload }: Props) {
   ) : null
 }
 
-/** Honor the leave guards of moves, corrections, rack entry, and player setup in progress. */
-function leaveAllowed() {
+/**
+ * Save committed games, then activate the downloaded worker, or reload if another window already did.
+ * Returns what blocks it if a move or hold appeared while saving.
+ */
+async function install(
+  /** This window's update state. */
+  current: UpdateState,
+) {
+  if (current.activated) return reload(current)
+  await current.save?.()
+  const blocked = blocker()
+  if (blocked) return blocked
+  current.requested = true
+  await current.activate?.()
+}
+
+/** Save committed games, then reload unless a move or hold appeared meanwhile, which it returns. */
+async function reload(
+  /** This window's update state. */
+  current: UpdateState,
+) {
+  await current.save?.()
+  const blocked = blocker()
+  if (blocked) return blocked
+  location.reload()
+}
+
+/** What a reload now would lose, from update holds or the leave guards of moves and entries in progress. */
+function blocker() {
+  const [hold] = updateHolds
+  if (hold) return hold.message
   const leaving = new Event("beforeunload", { cancelable: true })
   window.dispatchEvent(leaving)
-  return !leaving.defaultPrevented
+  return leaving.defaultPrevented ? finishFirst : undefined
 }
 
 const hiddenRetries = 30
@@ -234,8 +303,12 @@ const inputEvents = ["pointerdown", "keydown", "touchstart", "wheel"] as const
 type UpdateState = {
   /** Send the waiting worker its skip-waiting message. */
   activate?: (reloadPage?: boolean) => Promise<void>
+  /** Finish writing committed games to IndexedDB. */
+  save?: () => Promise<void>
   /** The registration whose worker script is checked for changes. */
   registration?: ServiceWorkerRegistration
+  /** New workers whose progress this window follows. */
+  watched: Set<ServiceWorker>
   /** When this window first learned of the update. */
   pendingSince?: number
   /** Whether the new worker already controls this window, so only a reload remains. */
@@ -259,7 +332,14 @@ type UpdateEvents = {
   activated: () => void
 }
 
+declare global {
+  interface Window {
+    /** The service worker that served this page, recorded in index.html before the app loads. */
+    pageController?: ServiceWorker | null
+  }
+}
+
 type Props = {
-  /** Finish writing committed games to IndexedDB before reloading. */
+  /** Finish writing committed games to IndexedDB before activating an update and before reloading. */
   beforeReload: () => Promise<void>
 }

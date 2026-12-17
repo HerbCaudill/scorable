@@ -1,8 +1,8 @@
 import { expect, test, type Page } from "@playwright/test"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
-import { GamePage } from "../e2e/pages/game.page"
-import { PlayerSetupPage } from "../e2e/pages/player-setup.page"
+import { GamePage } from "../pages/game.page"
+import { PlayerSetupPage } from "../pages/player-setup.page"
 
 test("installs an update while each window is hidden, once its unfinished move is gone", async ({
   page,
@@ -17,6 +17,12 @@ test("installs an update while each window is hidden, once its unfinished move i
     await expect(game.getCellByLabel("H8").getByText("C", { exact: true })).toBeVisible()
 
     const other = await context.newPage()
+    // Only a reload over the unfinished move would make the browser ask "Leave site?".
+    const prompts: string[] = []
+    other.on("dialog", dialog => {
+      prompts.push(dialog.type())
+      void dialog.dismiss()
+    })
     await other.goto(page.url())
     const otherGame = new GamePage(other)
     await addDraft(otherGame)
@@ -45,6 +51,39 @@ test("installs an update while each window is hidden, once its unfinished move i
     await expect(other.getByRole("complementary", { name: "App update" })).toHaveCount(0)
     await Promise.all([other.waitForEvent("load"), clearDraft(otherGame)])
     expect(await isMarked(other)).toBe(false)
+    expect(prompts).toEqual([])
+  })
+})
+
+test("reloads a window whose update another window activated at once", async ({
+  page,
+  baseURL,
+}) => {
+  await withReleases(baseURL!, async (origin, release) => {
+    await startInUse(page, origin)
+    await mark(page)
+    // Workbox would report the waiting worker only after a short timer, and never once it is gone.
+    await release(page, { activateAtOnce: true })
+    expect(await isMarked(page)).toBe(true)
+    await Promise.all([page.waitForEvent("load"), hide(page)])
+    expect(await isMarked(page)).toBe(false)
+  })
+})
+
+test("reloads a window that no worker controlled yet", async ({ page, baseURL }) => {
+  await withReleases(baseURL!, async (origin, release) => {
+    // A first visit stays uncontrolled, so the browser reports no controller change to it.
+    await page.goto(origin)
+    await expect(page).toHaveTitle(appTitle)
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready
+    })
+    expect(await page.evaluate(() => navigator.serviceWorker.controller)).toBeNull()
+    await page.keyboard.press("Shift")
+    await mark(page)
+    await release(page)
+    await Promise.all([page.waitForEvent("load"), hide(page)])
+    expect(await isMarked(page)).toBe(false)
   })
 })
 
@@ -60,7 +99,7 @@ test("offers the update button when an unfinished move keeps the app in the fore
     await mark(page)
     await release(page)
     const notice = page.getByRole("complementary", { name: "App update" })
-    // Workbox reports the waiting worker on a short timer; run it before the long wait.
+    // Run any short timers before the long wait.
     await page.clock.fastForward("01:00")
     await page.clock.fastForward("58:00")
     // Let the page render whatever the elapsed hour's timers produced before checking.
@@ -96,15 +135,29 @@ async function withReleases(
   /** The production preview being proxied. */
   baseURL: string,
   /** The test, given the proxy origin and a function that publishes and detects a release. */
-  run: (origin: string, release: (page: Page) => Promise<void>) => Promise<void>,
+  run: (origin: string, release: Release) => Promise<void>,
 ) {
   // Chrome bypasses request interception when fetching an updated worker.
   let released = false
   const server = createServer(async (request, response) => {
     try {
-      const upstream = await fetch(new URL(request.url!, baseURL))
+      // Pass every request through, so requests reach the preview as they would in production.
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk as Buffer)
+      const headers = new Headers()
+      for (const [name, value] of Object.entries(request.headers))
+        if (value !== undefined && !hopHeaders.has(name)) headers.set(name, String(value))
+      const upstream = await fetch(new URL(request.url!, baseURL), {
+        method: request.method,
+        headers,
+        body: chunks.length ? Buffer.concat(chunks) : undefined,
+        redirect: "manual",
+      })
       response.statusCode = upstream.status
-      response.setHeader("Content-Type", upstream.headers.get("content-type") ?? "text/plain")
+      upstream.headers.forEach((value, name) => {
+        // fetch already decoded the body.
+        if (!hopHeaders.has(name) && name !== "content-encoding") response.setHeader(name, value)
+      })
       const body = Buffer.from(await upstream.arrayBuffer())
       response.end(
         released && request.url === "/sw.js"
@@ -117,16 +170,39 @@ async function withReleases(
   })
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  /** Publish the new worker and wait until the browser holds it in waiting. */
-  const release = async (page: Page) => {
+  /** Publish the new worker and wait until the browser holds it in waiting or has activated it. */
+  const release: Release = async (page, { activateAtOnce = false } = {}) => {
     released = true
-    await page.evaluate(async () => {
-      const registration = await navigator.serviceWorker.getRegistration()
-      await registration!.update()
-    })
+    await page.evaluate(async activateAtOnce => {
+      const registration = (await navigator.serviceWorker.getRegistration())!
+      Object.assign(window, { previousWorker: registration.active })
+      await registration.update()
+      const worker = registration.installing ?? registration.waiting
+      if (!activateAtOnce || !worker) return
+      // Skip waiting the moment it installs, as a window hidden at that moment would.
+      await new Promise<void>(resolve => {
+        const installed = () => {
+          if (worker.state !== "installed") return
+          worker.removeEventListener("statechange", installed)
+          worker.postMessage({ type: "SKIP_WAITING" })
+          resolve()
+        }
+        worker.addEventListener("statechange", installed)
+        installed()
+      })
+    }, activateAtOnce)
+    // A new worker skips waiting by itself when no window is under the old one's control. Activating
+    // can take several seconds while it clears the previous build's 33 MB precache.
     await expect
-      .poll(() =>
-        page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.waiting),
+      .poll(
+        () =>
+          page.evaluate(async activateAtOnce => {
+            const registration = await navigator.serviceWorker.getRegistration()
+            const previous = (window as Window & { previousWorker?: ServiceWorker }).previousWorker
+            const replaced = registration?.active !== previous
+            return activateAtOnce ? replaced : !!registration?.waiting || replaced
+          }, activateAtOnce),
+        { timeout: 30_000 },
       )
       .toBe(true)
   }
@@ -140,18 +216,35 @@ async function withReleases(
   }
 }
 
-/** Load the app under a controlling worker and start a two-player game, which is also input. */
-async function startGame(
+/** Load the app under a controlling worker, then use it so it is no longer starting. */
+async function startInUse(
   /** The page to start. */
   page: Page,
   /** The proxy origin. */
   origin: string,
 ) {
   await page.goto(origin)
+  // Another app previewing on the same port would otherwise pass these tests in this one's place.
+  await expect(page).toHaveTitle(appTitle)
   await page.evaluate(async () => {
     await navigator.serviceWorker.ready
   })
   await page.reload()
+  // The app renders only after its WebAssembly and word list load. Until those requests finish, the
+  // old worker is still serving them and the browser holds back a new worker's activation.
+  await expect(page.getByRole("button", { name: "New game" })).toBeVisible({ timeout: 30_000 })
+  // A start counts as unnoticed until the first input.
+  await page.keyboard.press("Shift")
+}
+
+/** Load the app under a controlling worker and start a two-player game. */
+async function startGame(
+  /** The page to start. */
+  page: Page,
+  /** The proxy origin. */
+  origin: string,
+) {
+  await startInUse(page, origin)
   await page.getByRole("button", { name: "New game" }).click()
   const setup = new PlayerSetupPage(page)
   await setup.addNewPlayer(0, "Alice")
@@ -204,3 +297,22 @@ async function hide(
     document.dispatchEvent(new Event("visibilitychange"))
   })
 }
+
+const appTitle = "Scorable"
+/** Headers that describe one connection, or would let the preview skip sending a changed worker. */
+const hopHeaders = new Set([
+  "host",
+  "connection",
+  "content-length",
+  "transfer-encoding",
+  "keep-alive",
+  "if-none-match",
+  "if-modified-since",
+])
+
+type Release = (
+  /** The page that asks the browser to check for the new worker. */
+  page: Page,
+  /** Whether to activate the new worker the moment it installs. */
+  options?: { activateAtOnce?: boolean },
+) => Promise<void>

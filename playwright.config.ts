@@ -5,6 +5,7 @@ const SYNC_SERVER_PORT = 3031
 
 export default defineConfig({
   testDir: "./e2e",
+  testIgnore: "**/pwa/**",
   timeout: 10000,
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
