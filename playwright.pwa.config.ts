@@ -13,6 +13,7 @@ export default defineConfig({
     command: "pnpm build && pnpm preview --host 127.0.0.1 --port 7184 --strictPort",
     url: "http://127.0.0.1:7184",
     reuseExistingServer: false,
-    timeout: 120_000,
+    // The production build bundles a 31 MB word list and can take minutes on slower machines.
+    timeout: 300_000,
   },
 })

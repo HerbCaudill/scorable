@@ -36,7 +36,8 @@ export default defineConfig({
       reuseExistingServer: false,
     },
     {
-      command: `VITE_SYNC_SERVER_URL=ws://localhost:${SYNC_SERVER_PORT} pnpm dev:app --port ${PORT}`,
+      command: `pnpm dev:app --port ${PORT}`,
+      env: { VITE_SYNC_SERVER_URL: `ws://localhost:${SYNC_SERVER_PORT}` },
       url: `http://localhost:${PORT}`,
       reuseExistingServer: false,
     },
